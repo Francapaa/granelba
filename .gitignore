@@ -2,3 +2,5 @@
 outputs/
 work/
 node_modules/
+.vercel
+.env*
