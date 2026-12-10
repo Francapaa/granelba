@@ -1,0 +1,4 @@
+# Archivos de trabajo locales (no forman parte del sitio publicado)
+outputs/
+work/
+node_modules/
