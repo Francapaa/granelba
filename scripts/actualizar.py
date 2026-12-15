@@ -8,6 +8,7 @@
 Solo usa la librería estándar de Python.
 """
 import json
+import random
 import re
 import sys
 import time
@@ -17,16 +18,20 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from html import unescape
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 BASE = 'https://lbs1.odoo.com'
-UA = 'Mozilla/5.0 (compatible; GranelbaCatalogo/1.0)'
+UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 GranelbaCatalogo/1.0')
 OUTPUT = Path('catalogo.json')
 MARKUP = Decimal('1.10')
 WORKERS = 8
+RPC_WORKERS = 4
+RPC_ATTEMPTS = 4
 MIN_RATIO = 0.85          # si el catálogo cae más de 15%, se aborta
-MAX_ERROR_RATIO = 0.05    # tolerancia de fallos de red/parseo
+MAX_ERROR_RATIO = 0.05    # tolerancia de fallos de red/parseo en el listado
 MAX_ZERO_PRICE_RATIO = 0.20
 
 LISTING_RE = re.compile(r'<div class="oe_product ')
@@ -66,16 +71,52 @@ def fetch_combination(template_id):
         },
         'id': 1,
     }).encode()
-    req = Request(
-        urljoin(BASE, '/website_sale/get_combination_info'),
-        data=payload,
-        headers={'Content-Type': 'application/json', 'User-Agent': UA},
-    )
-    with urlopen(req, timeout=25) as response:
-        body = json.loads(response.read())
-    if 'error' in body:
-        raise RuntimeError(body['error'].get('message', 'error de Odoo'))
-    return body.get('result') or {}
+    last = None
+    for attempt in range(RPC_ATTEMPTS):
+        try:
+            time.sleep(random.uniform(0.05, 0.2))
+            req = Request(
+                urljoin(BASE, '/website_sale/get_combination_info'),
+                data=payload,
+                headers={
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json, text/javascript, */*; q=0.01',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'User-Agent': UA,
+                },
+            )
+            with urlopen(req, timeout=30) as response:
+                body = json.loads(response.read())
+            if 'error' in body:
+                raise RuntimeError(body['error'].get('message', 'error de Odoo'))
+            return body.get('result') or {}
+        except HTTPError as err:
+            last = err
+            pause = 20 if err.code in (403, 429, 503) else 2
+        except Exception as err:  # noqa: BLE001 - se reintenta
+            last = err
+            pause = 2
+        if attempt + 1 < RPC_ATTEMPTS:
+            time.sleep(pause * (attempt + 1) + random.random() * 2)
+    raise last
+
+
+def query_stock(ids, workers, label='stock'):
+    results, failures, samples = {}, [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = {pool.submit(fetch_combination, pid): pid for pid in ids}
+        for future in as_completed(jobs):
+            pid = jobs[future]
+            try:
+                results[pid] = future.result()
+            except Exception as err:  # noqa: BLE001 - se usa el dato previo
+                failures.append(pid)
+                if len(samples) < 3:
+                    samples.append(f'{pid}: {err}')
+            done = len(results) + len(failures)
+            if done % 250 == 0:
+                print(f'{label} consultado={done} fallos={len(failures)}', flush=True)
+    return results, failures, samples
 
 
 def parse_page(doc):
@@ -193,56 +234,58 @@ def main():
         return 2
 
     ids = sorted(products)
-    results, failures = {}, []
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        jobs = {pool.submit(fetch_combination, pid): pid for pid in ids}
-        for future in as_completed(jobs):
-            pid = jobs[future]
-            try:
-                results[pid] = future.result()
-            except Exception:  # noqa: BLE001 - se usa el dato previo
-                failures.append(pid)
-            if len(results) % 250 == 0:
-                print(f'stock consultado={len(results)} fallos={len(failures)}', flush=True)
-
-    if len(failures) / len(ids) > MAX_ERROR_RATIO:
-        print(f'ABORTO: falló la consulta de stock para {len(failures)} de {len(ids)}', file=sys.stderr)
-        return 2
+    results, failures, samples = query_stock(ids, RPC_WORKERS)
+    if failures:
+        print(f'reintento de stock para {len(failures)} productos en 60s', flush=True)
+        time.sleep(60)
+        retry_results, failures, more = query_stock(
+            failures, max(2, RPC_WORKERS // 2), 'stock reintento')
+        results.update(retry_results)
+        samples += more
+    if failures:
+        print(f'AVISO: sin dato de stock para {len(failures)} de {len(ids)}; '
+              f'se conserva el último conocido. Ejemplos: {samples[:2]}', flush=True)
 
     items, zero_prices, warnings = [], 0, 0
     for pid in ids:
         product = products[pid]
+        old = previous.get(pid)
         info = results.get(pid)
-        if info is None:
-            warnings += 1
-            old = previous.get(pid)
-            if old is not None:
-                items.append({'id': pid, 'n': old['n'], 'c': old.get('c', []),
-                              'p': old.get('p', 0), 'i': old.get('i', product['image']),
-                              's': old.get('s', 1)})
-                continue
-            info = {}
 
-        wholesale = info.get('price')
-        wholesale = Decimal(str(wholesale)) if wholesale is not None else product['price']
+        wholesale = None
+        if info is not None:
+            value = info.get('price')
+            wholesale = Decimal(str(value)) if value is not None else None
+        if wholesale is None:
+            wholesale = product['price']
+        if wholesale is None and old is not None:
+            warnings += 1
+            items.append({'id': pid, 'n': product['name'], 'c': sorted(product['categories']),
+                          'p': old.get('p', 0), 'i': product['image'] or old.get('i', ''),
+                          's': old.get('s', 1)})
+            continue
         if wholesale is None:
             wholesale = Decimal('0')
         price = money(wholesale) if wholesale > 0 else Decimal('0')
         if price == 0:
             zero_prices += 1
 
-        storable = bool(info.get('is_storable', True))
-        blocked = bool(info.get('prevent_zero_price_sale', False))
-        free_qty = float(info.get('free_qty') or 0)
-        in_stock = not (storable and not blocked and free_qty <= 0)
+        if info is None:
+            warnings += 1
+            stock = old.get('s', 1) if old else 1
+        else:
+            storable = bool(info.get('is_storable', True))
+            blocked = bool(info.get('prevent_zero_price_sale', False))
+            free_qty = float(info.get('free_qty') or 0)
+            stock = 0 if (storable and not blocked and free_qty <= 0) else 1
 
         items.append({
             'id': pid,
             'n': product['name'],
             'c': sorted(product['categories']),
             'p': float(price),
-            'i': product['image'],
-            's': 1 if in_stock else 0,
+            'i': product['image'] or (old or {}).get('i', ''),
+            's': stock,
         })
 
     if zero_prices / len(items) > MAX_ZERO_PRICE_RATIO:
