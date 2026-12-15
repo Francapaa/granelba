@@ -1,0 +1,43 @@
+name: Actualizar catálogo
+
+on:
+  schedule:
+    # Cada 3 días a las 12:00 UTC (9:00 en Argentina)
+    - cron: '0 12 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalogo
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sincronizar precios y stock
+        run: python3 scripts/actualizar.py
+
+      - name: Publicar cambios
+        run: |
+          if [ -z "$(git status --porcelain catalogo.json)" ]; then
+            echo "Sin cambios en el catálogo."
+            exit 0
+          fi
+          resumen="$(cat .resumen-catalogo 2>/dev/null || echo 'Actualización automática')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalogo.json
+          git commit -m "Actualizar catálogo: ${resumen%%$'\n'*}"
+          git push

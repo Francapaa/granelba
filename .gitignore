@@ -4,3 +4,4 @@ work/
 node_modules/
 .vercel
 .env*
+.resumen-catalogo
