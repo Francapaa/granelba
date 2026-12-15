@@ -8,11 +8,11 @@
 Solo usa la librería estándar de Python.
 """
 import json
+import os
 import random
 import re
 import sys
 import time
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -28,6 +28,7 @@ UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
 OUTPUT = Path('catalogo.json')
 MARKUP = Decimal('1.10')
 WORKERS = 8
+PPG = 200                 # productos por página que se le piden al listado
 RPC_WORKERS = 4
 RPC_ATTEMPTS = 4
 MIN_RATIO = 0.85          # si el catálogo cae más de 15%, se aborta
@@ -48,7 +49,8 @@ def fetch_text(path, tries=3, timeout=25):
     last = None
     for attempt in range(tries):
         try:
-            req = Request(urljoin(BASE, path), headers={'User-Agent': UA})
+            url = urljoin(BASE, path) + ('&' if '?' in path else '?') + f'ppg={PPG}'
+            req = Request(url, headers={'User-Agent': UA})
             with urlopen(req, timeout=timeout) as response:
                 return response.read().decode('utf-8', 'ignore')
         except Exception as err:  # noqa: BLE001 - reintento genérico de red
@@ -152,9 +154,9 @@ def root_of(path):
     return '/shop'
 
 
-def crawl():
-    queue = ['/shop']
-    seen = {'/shop'}
+def crawl(starts, discover_categories=False):
+    queue = list(dict.fromkeys(starts))
+    seen = set(queue)
     visited = {}
     errors = {}
     categories = {}
@@ -172,10 +174,11 @@ def crawl():
                 visited[path] = cards
                 if path == '/shop':
                     categories.update(cats)
-                    for link in cats:
-                        if link not in seen:
-                            seen.add(link)
-                            queue.append(link)
+                    if discover_categories:
+                        for link in cats:
+                            if link not in seen:
+                                seen.add(link)
+                                queue.append(link)
                 for link in links:
                     if link not in seen:
                         seen.add(link)
@@ -221,7 +224,7 @@ def load_previous():
 
 def main():
     previous = load_previous()
-    visited, categories, errors = crawl()
+    visited, categories, errors = crawl(['/shop'])
     products = consolidate(visited, categories)
 
     total_pages = len(visited) + len(errors)
@@ -232,6 +235,25 @@ def main():
     if not products:
         print('ABORTO: no se encontró ningún producto', file=sys.stderr)
         return 2
+
+    new_ids = [pid for pid in products if pid not in previous]
+    full = (os.environ.get('CATEGORIAS_COMPLETAS') == '1'
+            or not previous
+            or datetime.now().day == 1
+            or bool(new_ids))
+    if full and categories:
+        print(f'categorias: recorrido completo de {len(categories)} (nuevos={len(new_ids)})', flush=True)
+        more, _, more_errors = crawl(list(categories))
+        visited.update(more)
+        errors.update(more_errors)
+        products = consolidate(visited, categories)
+        total_pages = len(visited) + len(errors)
+        if total_pages and len(errors) / total_pages > MAX_ERROR_RATIO:
+            print(f'ABORTO: {len(errors)} de {total_pages} páginas fallaron', file=sys.stderr)
+            return 2
+        print(f'paginas={total_pages} errores={len(errors)} productos={len(products)}', flush=True)
+    else:
+        print('categorias: sin cambios, se conservan las del catálogo anterior', flush=True)
 
     ids = sorted(products)
     results, failures, samples = query_stock(ids, RPC_WORKERS)
@@ -260,7 +282,7 @@ def main():
             wholesale = product['price']
         if wholesale is None and old is not None:
             warnings += 1
-            items.append({'id': pid, 'n': product['name'], 'c': sorted(product['categories']),
+            items.append({'id': pid, 'n': product['name'], 'c': sorted(product['categories']) or old.get('c', []),
                           'p': old.get('p', 0), 'i': product['image'] or old.get('i', ''),
                           's': old.get('s', 1)})
             continue
@@ -282,7 +304,7 @@ def main():
         items.append({
             'id': pid,
             'n': product['name'],
-            'c': sorted(product['categories']),
+            'c': sorted(product['categories']) or (old or {}).get('c', []),
             'p': float(price),
             'i': product['image'] or (old or {}).get('i', ''),
             's': stock,
