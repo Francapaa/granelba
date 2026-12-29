@@ -65,6 +65,8 @@ body:has(.cart-dialog[open]){overflow:hidden}
 .cart-footer{border-top:1px solid var(--line);padding-bottom:max(16px,env(safe-area-inset-bottom))}
 .cart-total{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin:0;font-weight:750}
 .cart-quote{margin:8px 0 0;font-size:.9rem}
+.cart-checkout{display:grid;place-items:center;width:100%;min-height:44px;margin-top:12px}
+.cart-checkout.disabled{background:#ecebe7;color:#8a8f89;border-color:#e2ded7;cursor:not-allowed;pointer-events:none}
 .cart-status{min-height:1.3em;margin:3px 0 0;color:#25643b;font-size:.875rem;font-weight:700}
 .cart-list .cart-added{background:#e7f2df;border:1px solid #b5d3a8;border-radius:10px;padding:14px 12px}
 
@@ -135,6 +137,7 @@ body:has(.cart-dialog[open]){overflow:hidden}
     <div class="cart-footer">
       <p class="cart-total" role="status"><span>Subtotal</span><span id="subtotal-carrito"></span></p>
       <p class="cart-quote" id="precios-a-consultar" hidden>Las presentaciones con precio a consultar no se incluyen en el subtotal.</p>
+      <a class="action cart-checkout disabled" id="enviar-pedido" aria-disabled="true">Pedir por WhatsApp</a>
     </div>
   </div>
 </dialog>
@@ -188,6 +191,8 @@ body:has(.cart-dialog[open]){overflow:hidden}
   const cartSubtotal = document.getElementById('subtotal-carrito');
   const cartOpenTotal = document.getElementById('total-acceso-carrito');
   const quoteNote = document.getElementById('precios-a-consultar');
+  const cartCheckout = document.getElementById('enviar-pedido');
+  const whatsappNumber = '5491158850117';
   const cart = loadCart();
   let cartOpener = cartOpen;
   let confirmationTimer;
@@ -262,6 +267,36 @@ body:has(.cart-dialog[open]){overflow:hidden}
     cartSubtotal.textContent = subtotal;
     cartOpenTotal.textContent = subtotal;
     quoteNote.hidden = !needsQuote;
+    updateCheckout(subtotalCents, needsQuote);
+  }
+
+  function orderMessage(subtotalCents, needsQuote) {
+    const lines = ['¡Hola, Granelba! Quiero hacer este pedido:', ''];
+    for (const [key, quantity] of cart) {
+      const product = productsByKey.get(key);
+      const cents = Math.round(Number(product.p) * 100);
+      const price = cents ? money.format(cents * quantity / 100)+' ARS' : 'Consultar precio';
+      lines.push('- '+quantity+' x '+product.n+' — '+price);
+    }
+    lines.push('', 'Subtotal: '+money.format(subtotalCents / 100)+' ARS');
+    if (needsQuote) lines.push('Hay presentaciones con precio a consultar.');
+    lines.push('', '¿Podés confirmarme la disponibilidad?');
+    return lines.join('\n');
+  }
+
+  function updateCheckout(subtotalCents, needsQuote) {
+    const ready = cart.size > 0;
+    cartCheckout.classList.toggle('disabled', !ready);
+    cartCheckout.setAttribute('aria-disabled', ready ? 'false' : 'true');
+    if (!ready) {
+      cartCheckout.removeAttribute('href');
+      cartCheckout.removeAttribute('target');
+      cartCheckout.removeAttribute('rel');
+      return;
+    }
+    cartCheckout.href = 'https://wa.me/'+whatsappNumber+'?text='+encodeURIComponent(orderMessage(subtotalCents, needsQuote));
+    cartCheckout.target = '_blank';
+    cartCheckout.rel = 'noopener noreferrer';
   }
 
   function openCart(opener) {
@@ -277,6 +312,9 @@ body:has(.cart-dialog[open]){overflow:hidden}
 
   cartOpen.addEventListener('click', () => openCart(cartOpen));
   cartClose.addEventListener('click', () => cartDialog.close());
+  cartCheckout.addEventListener('click', event => {
+    if (!cart.size) event.preventDefault();
+  });
   cartDialog.addEventListener('close', () => {
     clearCartConfirmation();
     (cartOpener.isConnected ? cartOpener : cartOpen).focus({preventScroll:true});
